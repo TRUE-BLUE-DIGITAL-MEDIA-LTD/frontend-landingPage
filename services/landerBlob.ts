@@ -5,7 +5,8 @@ import type {
   ResponseGetLandingPageService,
 } from "../interfaces";
 import { LANDER_API_DEV_ORIGIN } from "./lander-api";
-import { pickLander } from "./pick-lander";
+import { pickFromPool, pickLander } from "./pick-lander";
+import { resolveRoute, type UnmatchedPathMode } from "./resolve-route";
 
 export const LANDER_BLOB_STORE = "landers";
 export const LANDER_BLOB_KEY = "domain";
@@ -15,7 +16,10 @@ export const LANDER_VERSION_HEADER = "x-oxy-lander-version";
 export interface LanderBlobLander {
   id: string;
   percent: number;
+  /** Canonical "/promo"; null is the home route. Old rows may hold "promo". */
   route: string | null;
+  /** true: the route also matches everything under it. Absent on old blobs. */
+  routeWildcard?: boolean;
   language: string;
   primaryLanguage: string | null;
   supportedLanguages: string[];
@@ -33,7 +37,13 @@ export interface LanderBlobLander {
 
 export interface LanderBlob {
   version: string;
-  domain: { id: string; name: string; googleAnalyticsId: string | null };
+  domain: {
+    id: string;
+    name: string;
+    googleAnalyticsId: string | null;
+    /** What a path with no route gets. Absent on old blobs: "not_found". */
+    unmatchedPathMode?: UnmatchedPathMode;
+  };
   landers: LanderBlobLander[];
 }
 
@@ -67,6 +77,37 @@ export function pickFromBlob(
     return { domain } as unknown as ResponseGetLandingPageService;
   }
   return { ...picked, domain } as unknown as ResponseGetLandingPageService;
+}
+
+export type LanderResolution =
+  | { kind: "page"; landingPage: ResponseGetLandingPageService }
+  | { kind: "redirect_home" }
+  | { kind: "not_found" };
+
+/**
+ * The lander for a request path, following the domain's routes (see
+ * resolve-route.ts). "/" never answers redirect_home or not_found: with no
+ * blob or no eligible lander it is a page carrying only the domain, exactly
+ * as pickFromBlob does.
+ */
+export function resolveFromBlob(
+  blob: LanderBlob | null,
+  opts: { host: string; language: Language; path?: string },
+  random: () => number = Math.random,
+): LanderResolution {
+  const resolution = resolveRoute(
+    blob?.landers ?? [],
+    opts.path,
+    blob?.domain.unmatchedPathMode,
+  );
+  if (resolution.kind !== "pool") return resolution;
+
+  const domain = (blob?.domain ?? { name: opts.host }) as unknown as Domain;
+  const picked = pickFromPool(resolution.landers, opts.language, random);
+  const landingPage = (picked
+    ? { ...picked, domain }
+    : { domain }) as unknown as ResponseGetLandingPageService;
+  return { kind: "page", landingPage };
 }
 
 /**
@@ -114,13 +155,16 @@ async function isUnknownDomain(res: Response): Promise<boolean> {
   return body?.errors?.[0] === "DOMAIN_UNKNOWN";
 }
 
-export async function GetLandingPageFromBlob(dto: {
+/** The lander (or redirect / 404) for a request path on this site. */
+export async function ResolveLandingPageFromBlob(dto: {
   host: string;
   language: Language;
-  route?: string;
-}): Promise<{ landingPage: ResponseGetLandingPageService; version: string | null }> {
-  const blob = shouldUseDevApi()
-    ? await readLanderBlobFromDevApi(dto.host)
-    : await readLanderBlob();
-  return { landingPage: pickFromBlob(blob, dto), version: blob?.version ?? null };
+  path?: string;
+}): Promise<{ resolution: LanderResolution; version: string | null }> {
+  const blob = await readBlobForHost(dto.host);
+  return { resolution: resolveFromBlob(blob, dto), version: blob?.version ?? null };
+}
+
+function readBlobForHost(host: string): Promise<LanderBlob | null> {
+  return shouldUseDevApi() ? readLanderBlobFromDevApi(host) : readLanderBlob();
 }
