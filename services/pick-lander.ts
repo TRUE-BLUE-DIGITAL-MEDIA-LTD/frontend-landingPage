@@ -1,3 +1,5 @@
+import { normalizeRoute } from "./resolve-route";
+
 export interface LanderCandidate {
   id: string;
   percent: number;
@@ -13,23 +15,37 @@ export interface LanderCandidate {
  * Filtering semantics match the historical in-service logic exactly:
  * route match (or route-less pool), percent > 0, then language narrowing
  * that keeps the full pool when nothing matches the visitor's language.
+ *
+ * Routes are compared in canonical form, so a legacy "promo" and "/promo"
+ * are the same route. Wildcards and the unmatched-path setting are resolved
+ * before this, in resolve-route.ts.
  */
 export function pickLander<T extends LanderCandidate>(
   landers: T[],
   opts: { route?: string; language: string },
   random: () => number = Math.random,
 ): T | undefined {
-  let pool = opts.route
-    ? landers.filter((l) => l.route === opts.route)
-    : landers.filter((l) => !l.route);
+  const route = normalizeRoute(opts.route);
+  const pool = landers.filter((l) => normalizeRoute(l.route) === route);
+  return pickFromPool(pool, opts.language, random);
+}
 
-  pool = pool.filter((l) => l.percent > 0);
+/**
+ * The pick inside one route's pool: percent > 0, language narrowing, then a
+ * draw weighted by percent.
+ */
+export function pickFromPool<T extends LanderCandidate>(
+  landers: T[],
+  language: string,
+  random: () => number = Math.random,
+): T | undefined {
+  let pool = landers.filter((l) => l.percent > 0);
 
   const languageMatched = pool.filter((l) => {
     const supported = l.supportedLanguages ?? [];
-    if (supported.length > 0) return supported.includes(opts.language);
+    if (supported.length > 0) return supported.includes(language);
     // Pre-migration row with no supportedLanguages: keep the legacy match.
-    return l.language === opts.language;
+    return l.language === language;
   });
   if (languageMatched.length !== 0) {
     pool = languageMatched;
