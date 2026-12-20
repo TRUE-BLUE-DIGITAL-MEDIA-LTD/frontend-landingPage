@@ -34,6 +34,13 @@ describe("pickLander", () => {
     expect(picked?.id).toBe("routed");
   });
 
+  it("treats a legacy route without a leading slash as the same route", () => {
+    const pool = [lander({ id: "root" }), lander({ id: "legacy", route: "promo" })];
+    expect(pickLander(pool, { language: "en", route: "/promo" }, () => 0.5)?.id).toBe("legacy");
+    const canonical = [lander({ id: "new", route: "/promo" })];
+    expect(pickLander(canonical, { language: "en", route: "promo" }, () => 0.5)?.id).toBe("new");
+  });
+
   it("excludes landers with percent <= 0", () => {
     const picked = pickLander(
       [lander({ id: "off", percent: 0 }), lander({ id: "on", percent: 50 })],

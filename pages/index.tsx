@@ -1,11 +1,6 @@
 import { CreateEmailService, ValidateEmail } from "@/services/email";
-import {
-  GetLandingPageFromBlob,
-  LANDER_VERSION_HEADER,
-} from "@/services/landerBlob";
 import { DirectLinkService } from "@/services/merchant";
 import * as crypto from "crypto";
-import { JSDOM } from "jsdom";
 import { GetServerSideProps } from "next";
 import Head from "next/head";
 import { useRouter } from "next/router";
@@ -20,18 +15,11 @@ import {
 } from "@/services/tracking";
 import { isMainTarget } from "@/services/main-target";
 import { isNewTabAnchor } from "@/services/new-tab";
+import { followAnchor } from "@/services/anchor-navigation";
 import { resolveSelfAnchorToMainLink } from "@/services/main-cta";
 import { initSignupForms } from "@/services/signup-form";
-import {
-  landerApiOrigin,
-  setLanderCountryCode,
-  setLegacyVisitorId,
-} from "@/services/lander-api";
-import {
-  countryCodeFromNetlifyHeader,
-  countryFromNetlifyHeader,
-  NETLIFY_GEO_HEADER,
-} from "../server/geo";
+import { setLanderCountryCode, setLegacyVisitorId } from "@/services/lander-api";
+import { landerServerSideProps } from "../server/lander-props";
 
 function Index({
   landingPage,
@@ -131,7 +119,12 @@ function Index({
         if (isNewTabAnchor(button.target)) {
           return;
         }
-        router.push(href);
+        // Another route of this domain is another lander: it needs a full
+        // page load, not a client-side transition (see anchor-navigation).
+        followAnchor(href, window.location.href, {
+          assign: (url) => window.location.assign(url),
+          push: (url) => router.push(url),
+        });
         e.preventDefault();
       });
     });
@@ -480,99 +473,6 @@ function Index({
   );
 }
 export default Index;
-export const getServerSideProps: GetServerSideProps = async (ctx) => {
-  let host = ctx.req.headers.host;
-  // Country comes from Netlify's geo header — no network call, no stall.
-  // Analytics keeps its historical default when the header is absent.
-  const country =
-    countryFromNetlifyHeader(ctx.req.headers[NETLIFY_GEO_HEADER]) ??
-    "United States";
-  const countryCode =
-    countryCodeFromNetlifyHeader(ctx.req.headers[NETLIFY_GEO_HEADER]) ?? null;
-
-  if (process.env.NEXT_PUBLIC_NODE_ENV === "development") {
-    host = "localhost:8181";
-  } else {
-    host = ctx.req.headers.host;
-  }
-  const acceptLanguage = ctx.req.headers["accept-language"];
-  // Initial language guess from Accept-Language; refined below once we know
-  // which languages the matched lander actually supports.
-  const initialGuess = ((acceptLanguage ?? "en")
-    .split(",")[0]
-    ?.split(";")[0]
-    ?.split("-")[0]
-    ?.toLowerCase() || "en") as Language;
-
-  try {
-    const { landingPage, version } = await GetLandingPageFromBlob({
-      host,
-      language: initialGuess,
-    });
-    // Lets the dashboard verify a publish reached this site (see lander-publish).
-    if (version) ctx.res.setHeader(LANDER_VERSION_HEADER, version);
-
-    const { pickLanguage } = await import("../server/render/pick-language");
-    const supported = (
-      landingPage.supportedLanguages?.length
-        ? landingPage.supportedLanguages
-        : [landingPage.language]
-    ) as Language[];
-    const primary = (landingPage.primaryLanguage ??
-      landingPage.language) as Language;
-    const finalLanguage = pickLanguage(acceptLanguage, supported, primary);
-
-    // View recording (and the visitor cookie) moved to the client beacon —
-    // see servers/lander-api (POST /v1/view). The render path never writes to the DB.
-
-    const dom = new JSDOM(landingPage.html);
-
-    const { stripParityScripts } =
-      await import("../server/render/strip-parity-scripts");
-    stripParityScripts(dom.window.document, host);
-
-    // NEW: i18n substitution
-    const { applyI18nSubstitution } =
-      await import("../server/render/substitute-i18n");
-    applyI18nSubstitution(
-      dom.window.document,
-      landingPage.translations ?? null,
-      finalLanguage,
-      primary,
-    );
-
-    const { stampMultipleFormMeta } =
-      await import("../server/render/stamp-multiple-form");
-    stampMultipleFormMeta(dom.window.document, {
-      landingPageId: landingPage.id,
-      fallbackLink: landingPage.mainButton ?? "",
-      apiOrigin: landerApiOrigin(host ?? ""),
-      countryCode: countryCode ?? "",
-    });
-
-    // Serialize ONCE at the end
-    const updatedHTML: string = dom.serialize();
-
-    return {
-      props: {
-        updatedHTML: updatedHTML ?? null,
-        landingPage: landingPage ?? null,
-        country,
-        countryCode,
-        // The cookie the lander used to set for returning-visitor analytics;
-        // HttpOnly, so it is handed to the page here (see resolveVisitor).
-        legacyVisitorId: /^[0-9a-f-]{36}$/i.test(ctx.req.cookies?.oxy_vid ?? "")
-          ? ctx.req.cookies.oxy_vid
-          : null,
-        finalLanguage,
-      },
-    };
-  } catch (error) {
-    console.error(error);
-    return {
-      props: {
-        errorMessage: error.message,
-      },
-    };
-  }
-};
+// "/" is the domain's home route. Every other path is pages/[...path].tsx.
+export const getServerSideProps: GetServerSideProps = (ctx) =>
+  landerServerSideProps(ctx, "/");
